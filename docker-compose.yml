@@ -1,0 +1,19 @@
+services:
+  ai-worker:
+    build: .
+    container_name: starter_kit_ai_worker
+    restart: unless-stopped
+    env_file: .env
+    networks:
+      - starter_kit_backend_starter_kit_backend_network
+
+# Joins the starter_kit_backend stack's existing network (declared there as
+# `starter_kit_backend_network`, Compose-prefixed at runtime to
+# `starter_kit_backend_starter_kit_backend_network`) so this container can
+# reach Redis by hostname `redis`, without adding this service into the
+# backend repo's own docker-compose.yml. Requires the backend stack to
+# already be up (`cd starter_kit_backend && docker compose up -d`) before
+# this one, since `external: true` expects the network to already exist.
+networks:
+  starter_kit_backend_starter_kit_backend_network:
+    external: true

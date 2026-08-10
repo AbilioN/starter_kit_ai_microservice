@@ -1,0 +1,40 @@
+import json
+import logging
+
+import redis
+
+from .config import Settings
+
+logger = logging.getLogger(__name__)
+
+
+class RedisQueueClient:
+    """
+    Thin wrapper around the two raw Redis lists Laravel and this worker
+    share. Laravel LPUSHes onto `openai_requests` and RPOPs from
+    `openai_responses` (see ProcessOpenAIRequest.php / ListenOpenAIResponses.php)
+    — that's LPUSH+RPOP, i.e. FIFO. To preserve that same FIFO ordering on
+    the request side, this worker must pop with BRPOP (not BLPOP, which
+    would process newest-first) and must push responses with LPUSH so
+    Laravel's RPOP sees them in the order they were produced.
+    """
+
+    def __init__(self, settings: Settings):
+        self._settings = settings
+        self._client = redis.Redis(
+            host=settings.redis_host,
+            port=settings.redis_port,
+            password=settings.redis_password or None,
+            decode_responses=True,
+        )
+
+    def pop_request(self, timeout: int) -> str | None:
+        result = self._client.brpop([self._settings.redis_request_queue], timeout=timeout)
+        if result is None:
+            return None
+        _key, value = result
+        return value
+
+    def push_response(self, payload: dict) -> None:
+        self._client.lpush(self._settings.redis_response_queue, json.dumps(payload))
+        logger.info("pushed response", extra={"id": payload.get("id")})
