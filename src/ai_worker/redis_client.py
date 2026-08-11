@@ -26,6 +26,12 @@ class RedisQueueClient:
             port=settings.redis_port,
             password=settings.redis_password or None,
             decode_responses=True,
+            # Every consumer thread parks a connection inside BRPOP for up to
+            # brpop_timeout_seconds, so the pool has to hold at least one per
+            # thread, plus headroom for the LPUSHes going the other way.
+            # redis-py is thread-safe: each command checks a connection out of
+            # this pool, so one client instance is shared by all threads.
+            max_connections=settings.worker_concurrency + 4,
         )
 
     def pop_request(self, timeout: int) -> str | None:

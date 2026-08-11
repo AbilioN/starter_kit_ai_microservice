@@ -31,6 +31,22 @@ class Settings(BaseSettings):
     # instead of ignoring SIGTERM until the next message arrives.
     brpop_timeout_seconds: int = 5
 
+    # How many requests this worker handles at once.
+    #
+    # This used to be effectively 1: a single loop that popped a request, made
+    # a blocking OpenAI call taking seconds, then popped the next one. Since
+    # `openai_requests` is a single list shared by EVERY tenant, that meant one
+    # tenant's slow completion blocked all the others behind it.
+    #
+    # Threads (not asyncio) because the OpenAI and redis-py clients used here
+    # are both synchronous, and the work is entirely I/O-bound waiting on the
+    # OpenAI API — the GIL is released for the duration of those calls.
+    #
+    # Raising this consumes proportionally more OpenAI rate limit. Note that
+    # tenants with their own BYOK key draw on their own quota, so the ceiling
+    # that matters is the global fallback key's.
+    worker_concurrency: int = 4
+
 
 def load_settings() -> Settings:
     return Settings()

@@ -1,6 +1,8 @@
+import contextlib
 import json
 import logging
 import signal
+import threading
 import types
 
 from pydantic import ValidationError
@@ -14,13 +16,36 @@ logger = logging.getLogger(__name__)
 
 ERROR_REPLY = "Sorry, I encountered an error processing your request. Please try again later."
 
-_shutdown_requested = False
+_shutdown = threading.Event()
+
+# Striped locks keeping replies for the SAME conversation in order.
+#
+# Without this, two messages sent quickly to the same agent could be handled by
+# two threads and their replies pushed in completion order rather than send
+# order — the second answer landing above the first in the transcript. Striping
+# (rather than a lock per chat_id) keeps the memory bounded and needs no
+# eviction; unrelated chats colliding on a stripe only lose a little
+# parallelism, never correctness.
+#
+# LIMIT: this holds within ONE process. Running several worker containers
+# against the same queue restores the possible reordering, because the lock is
+# in-memory. Ordering across processes would need per-chat sharding of the
+# queue or a distributed lock — see
+# docs/07-queue-isolation-and-worker-concurrency.md.
+_CHAT_LOCK_STRIPES = 64
+_chat_locks = [threading.Lock() for _ in range(_CHAT_LOCK_STRIPES)]
+
+
+def _chat_lock(chat_id: str | None):
+    if not chat_id:
+        # Nothing to order against — malformed payloads with no routing info.
+        return contextlib.nullcontext()
+    return _chat_locks[hash(chat_id) % _CHAT_LOCK_STRIPES]
 
 
 def _handle_shutdown_signal(signum: int, frame: types.FrameType | None) -> None:
-    global _shutdown_requested
     logger.info("shutdown signal received", extra={"signum": signum})
-    _shutdown_requested = True
+    _shutdown.set()
 
 
 def install_signal_handlers() -> None:
@@ -35,6 +60,13 @@ def handle_one(raw: str, settings: Settings, redis_client: RedisQueueClient) -> 
         logger.error("malformed JSON on queue, dropping", extra={"raw": raw[:500]})
         return
 
+    chat_id = data.get("chat_id") if isinstance(data, dict) else None
+
+    with _chat_lock(chat_id):
+        _handle_parsed(data, settings, redis_client)
+
+
+def _handle_parsed(data, settings: Settings, redis_client: RedisQueueClient) -> None:
     try:
         request = OpenAIRequest.model_validate(data)
     except ValidationError as exc:
@@ -69,17 +101,74 @@ def handle_one(raw: str, settings: Settings, redis_client: RedisQueueClient) -> 
         })
 
 
-def run(settings: Settings, redis_client: RedisQueueClient) -> None:
-    install_signal_handlers()
-    logger.info(
-        "worker starting",
-        extra={"request_queue": settings.redis_request_queue, "response_queue": settings.redis_response_queue},
-    )
+def _consume_loop(name: str, settings: Settings, redis_client: RedisQueueClient) -> None:
+    """One consumer. Several of these run concurrently, each blocking on its own
+    BRPOP against the same list — Redis hands each queued request to exactly one
+    of them, so no dispatcher or work-splitting is needed."""
+    logger.info("consumer started", extra={"consumer": name})
 
-    while not _shutdown_requested:
-        raw = redis_client.pop_request(timeout=settings.brpop_timeout_seconds)
+    while not _shutdown.is_set():
+        try:
+            raw = redis_client.pop_request(timeout=settings.brpop_timeout_seconds)
+        except Exception:
+            # A Redis blip must not silently kill a consumer and shrink the
+            # pool for the rest of the process's life. Log, pause, reconnect on
+            # the next iteration.
+            logger.exception("failed to pop from request queue", extra={"consumer": name})
+            _shutdown.wait(timeout=1.0)
+            continue
+
         if raw is None:
             continue
-        handle_one(raw, settings, redis_client)
+
+        try:
+            handle_one(raw, settings, redis_client)
+        except Exception:
+            # handle_one already handles the expected failures; this is the
+            # last line of defence so one bad request cannot take a consumer
+            # down with it.
+            logger.exception("unhandled error while processing request", extra={"consumer": name})
+
+    logger.info("consumer stopped", extra={"consumer": name})
+
+
+def run(settings: Settings, redis_client: RedisQueueClient) -> None:
+    install_signal_handlers()
+
+    concurrency = max(1, settings.worker_concurrency)
+    logger.info(
+        "worker starting",
+        extra={
+            "request_queue": settings.redis_request_queue,
+            "response_queue": settings.redis_response_queue,
+            "concurrency": concurrency,
+        },
+    )
+
+    threads = [
+        threading.Thread(
+            target=_consume_loop,
+            args=(f"consumer-{i + 1}", settings, redis_client),
+            name=f"consumer-{i + 1}",
+            daemon=True,
+        )
+        for i in range(concurrency)
+    ]
+
+    for thread in threads:
+        thread.start()
+
+    # The main thread stays parked here so it remains the one receiving
+    # signals; the consumers exit on their own once the event is set. Joining
+    # (rather than returning immediately) means SIGTERM waits for in-flight
+    # OpenAI calls to finish instead of dropping their replies on the floor.
+    try:
+        while not _shutdown.is_set():
+            _shutdown.wait(timeout=1.0)
+    except KeyboardInterrupt:
+        _shutdown.set()
+
+    for thread in threads:
+        thread.join(timeout=settings.openai_timeout_seconds + settings.brpop_timeout_seconds + 5)
 
     logger.info("worker stopped")
