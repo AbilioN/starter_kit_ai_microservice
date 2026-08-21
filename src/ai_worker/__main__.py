@@ -6,7 +6,7 @@ from .worker import run
 
 def main() -> None:
     settings = load_settings()
-    configure_logging(settings.log_level)
+    configure_logging(settings.log_level, settings.log_format)
     redis_client = RedisQueueClient(settings)
     run(settings, redis_client)
 

@@ -41,6 +41,15 @@ class RedisQueueClient:
         _key, value = result
         return value
 
+    def write_heartbeat(self, payload: dict) -> None:
+        """Refresh the liveness key. Written with a TTL so it expires by itself
+        if this process dies, however it dies."""
+        self._client.setex(
+            self._settings.heartbeat_key,
+            self._settings.heartbeat_ttl_seconds,
+            json.dumps(payload),
+        )
+
     def push_response(self, payload: dict) -> None:
         self._client.lpush(self._settings.redis_response_queue, json.dumps(payload))
         logger.info("pushed response", extra={"id": payload.get("id")})

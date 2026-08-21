@@ -23,6 +23,12 @@ class Settings(BaseSettings):
 
     log_level: str = "INFO"
 
+    # "plain" (default) appends the caller's extras as key=value to a readable
+    # line; "json" emits one JSON object per line, matching the Laravel side's
+    # `json` log channel. Use json wherever logs are collected rather than read
+    # by eye.
+    log_format: str = "plain"
+
     openai_timeout_seconds: float = 30.0
     openai_max_retries: int = 3
 
@@ -46,6 +52,22 @@ class Settings(BaseSettings):
     # tenants with their own BYOK key draw on their own quota, so the ceiling
     # that matters is the global fallback key's.
     worker_concurrency: int = 4
+
+    # Liveness beacon read by the Laravel side's readiness probe
+    # (GET /api/health/ready -> CheckSystemHealthUseCase::checkAiBus).
+    #
+    # Without it, a dead worker and an idle one look identical from outside:
+    # both leave `openai_requests` sitting still. Queue depth only tells the
+    # two apart once requests have already piled up, i.e. once tenants are
+    # already waiting.
+    #
+    # The key is written with a TTL, so it disappears on its own when this
+    # process stops — no shutdown hook to forget, and a SIGKILL is reported
+    # just as reliably as a clean exit. Keep the TTL comfortably above the
+    # interval so a slow tick does not read as an outage.
+    heartbeat_key: str = "ai_worker:heartbeat"
+    heartbeat_interval_seconds: int = 10
+    heartbeat_ttl_seconds: int = 45
 
 
 def load_settings() -> Settings:

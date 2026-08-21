@@ -1,9 +1,11 @@
 import contextlib
 import json
 import logging
+import os
 import signal
 import threading
 import types
+from datetime import datetime, timezone
 
 from pydantic import ValidationError
 
@@ -90,9 +92,15 @@ def _handle_parsed(data, settings: Settings, redis_client: RedisQueueClient) -> 
             "user_id": request.user_id,
             "response": reply,
         })
-        logger.info("request processed", extra={"id": request.id, "chat_id": request.chat_id})
+        logger.info(
+            "request processed",
+            extra={"id": request.id, "chat_id": request.chat_id, "request_id": request.request_id},
+        )
     except Exception:
-        logger.exception("OpenAI call failed", extra={"id": request.id})
+        logger.exception(
+            "OpenAI call failed",
+            extra={"id": request.id, "request_id": request.request_id},
+        )
         redis_client.push_response({
             "id": request.id,
             "chat_id": request.chat_id,
@@ -132,6 +140,30 @@ def _consume_loop(name: str, settings: Settings, redis_client: RedisQueueClient)
     logger.info("consumer stopped", extra={"consumer": name})
 
 
+def _heartbeat_loop(settings: Settings, redis_client: RedisQueueClient) -> None:
+    """Refreshes the liveness key until shutdown.
+
+    Its own thread rather than a tick inside the consumer loop: a consumer
+    parked in a blocking OpenAI call would stop beating exactly when the worker
+    is busiest, reporting an outage during peak load — the one moment a false
+    alarm is most expensive.
+    """
+    payload_base = {"pid": os.getpid(), "concurrency": max(1, settings.worker_concurrency)}
+
+    while not _shutdown.is_set():
+        try:
+            redis_client.write_heartbeat(
+                {**payload_base, "at": datetime.now(timezone.utc).isoformat()}
+            )
+        except Exception:
+            # A Redis blip must not kill the beacon thread; the key's TTL will
+            # lapse and the readiness probe will say so, which is the correct
+            # outcome anyway.
+            logger.exception("failed to write heartbeat")
+
+        _shutdown.wait(timeout=settings.heartbeat_interval_seconds)
+
+
 def run(settings: Settings, redis_client: RedisQueueClient) -> None:
     install_signal_handlers()
 
@@ -155,8 +187,17 @@ def run(settings: Settings, redis_client: RedisQueueClient) -> None:
         for i in range(concurrency)
     ]
 
+    heartbeat = threading.Thread(
+        target=_heartbeat_loop,
+        args=(settings, redis_client),
+        name="heartbeat",
+        daemon=True,
+    )
+
     for thread in threads:
         thread.start()
+
+    heartbeat.start()
 
     # The main thread stays parked here so it remains the one receiving
     # signals; the consumers exit on their own once the event is set. Joining
@@ -170,5 +211,7 @@ def run(settings: Settings, redis_client: RedisQueueClient) -> None:
 
     for thread in threads:
         thread.join(timeout=settings.openai_timeout_seconds + settings.brpop_timeout_seconds + 5)
+
+    heartbeat.join(timeout=settings.heartbeat_interval_seconds + 1)
 
     logger.info("worker stopped")

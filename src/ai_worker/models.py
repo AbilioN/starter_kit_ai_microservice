@@ -25,6 +25,12 @@ class OpenAIRequest(BaseModel):
     message: str
     tenant_id: str | None = None
     timestamp: str
+
+    # The HTTP request that started this, carried through Laravel's queue so
+    # the chat message and the reply it eventually produces share one id in
+    # the logs across all three processes. Optional: console-dispatched jobs
+    # have no originating request.
+    request_id: str | None = None
     status: str = "pending"
 
     # BYOK overrides, resolved server-side by Laravel from
