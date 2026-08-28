@@ -34,7 +34,7 @@ def _valid_raw(**overrides) -> str:
 
 def test_valid_request_pushes_generated_reply(settings, monkeypatch):
     redis_client = FakeRedisClient()
-    monkeypatch.setattr(worker, "generate_reply", lambda request, settings: "the reply")
+    monkeypatch.setattr(worker, "run_turn", lambda request, settings, http: "the reply")
 
     worker.handle_one(_valid_raw(), settings, redis_client)
 
@@ -74,10 +74,10 @@ def test_missing_id_is_dropped_silently(settings):
 def test_openai_failure_pushes_error_reply_instead_of_crashing(settings, monkeypatch):
     redis_client = FakeRedisClient()
 
-    def _raise(request, settings):
+    def _raise(request, settings, http):
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(worker, "generate_reply", _raise)
+    monkeypatch.setattr(worker, "run_turn", _raise)
 
     worker.handle_one(_valid_raw(), settings, redis_client)
 
@@ -86,16 +86,16 @@ def test_openai_failure_pushes_error_reply_instead_of_crashing(settings, monkeyp
     ]
 
 
-def test_byok_fields_are_passed_through_to_generate_reply(settings, monkeypatch):
+def test_byok_fields_are_passed_through_to_run_turn(settings, monkeypatch):
     redis_client = FakeRedisClient()
     captured: dict = {}
 
-    def _capture(request: OpenAIRequest, settings):
+    def _capture(request: OpenAIRequest, settings, http):
         captured["api_key"] = request.api_key
         captured["model"] = request.model
         return "ok"
 
-    monkeypatch.setattr(worker, "generate_reply", _capture)
+    monkeypatch.setattr(worker, "run_turn", _capture)
 
     raw = _valid_raw(api_key="sk-tenant-key", model="gpt-4o")
     worker.handle_one(raw, settings, redis_client)
@@ -104,7 +104,7 @@ def test_byok_fields_are_passed_through_to_generate_reply(settings, monkeypatch)
 
 
 def test_history_is_parsed_in_order():
-    from ai_worker.openai_client import _build_messages
+    from ai_worker.openai_client import build_messages
 
     request = OpenAIRequest.model_validate({
         "id": "openai_1",
@@ -120,7 +120,7 @@ def test_history_is_parsed_in_order():
         ],
     })
 
-    messages = _build_messages(request)
+    messages = build_messages(request)
 
     assert messages[0]["role"] == "system"
     assert "AI Assistant" in messages[0]["content"]

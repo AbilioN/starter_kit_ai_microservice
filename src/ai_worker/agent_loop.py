@@ -1,0 +1,166 @@
+"""
+The tool-calling turn loop (roadmap 4.11).
+
+A turn is no longer one OpenAI call: the model may answer with `tool_calls`,
+which this loop executes by calling back into Laravel over HTTP, appends, and
+then asks the model again — up to a bounded number of rounds.
+
+State is per turn, held in locals. Never on an instance: the worker runs
+`WORKER_CONCURRENCY` consumer threads, and a budget on an attribute would leak
+across turns and across tenants.
+"""
+
+import json
+import logging
+import time
+
+import httpx
+
+from .config import Settings
+from .models import OpenAIRequest
+from .openai_client import build_client, build_messages, complete, resolve_model
+
+logger = logging.getLogger(__name__)
+
+
+class ToolTransportError(Exception):
+    """Non-recoverable. Abandons the turn, and the caller sends ERROR_REPLY.
+
+    Reserved for "the plumbing is broken": an expired grant, an unreachable
+    backend. Letting the model handle one of those just burns tokens on a
+    conversation that cannot succeed.
+    """
+
+
+def run_turn(request: OpenAIRequest, settings: Settings, http: httpx.Client) -> str:
+    if not request.tools or request.tool_grant is None:
+        # Exactly the pre-4.11 path.
+        return complete(
+            build_client(request, settings),
+            resolve_model(request, settings),
+            build_messages(request),
+            settings,
+        ).content or ""
+
+    client = build_client(request, settings)
+    model = resolve_model(request, settings)
+    messages = build_messages(request)
+    tools = [tool.model_dump() for tool in request.tools]
+
+    calls_left = request.max_tool_calls
+    deadline = time.monotonic() + settings.turn_budget_seconds
+
+    for round_number in range(1, request.max_rounds + 1):
+        reply = complete(client, model, messages, settings, tools=tools)
+
+        if not reply.tool_calls:
+            return reply.content or ""
+
+        logger.info(
+            "agent round requested tools",
+            extra={
+                "round": round_number,
+                "tools": [call.function.name for call in reply.tool_calls],
+                "request_id": request.request_id,
+            },
+        )
+
+        messages.append(_assistant_message(reply))
+
+        for call in reply.tool_calls:
+            if calls_left <= 0 or time.monotonic() > deadline:
+                messages.append(_tool_message(call.id, {
+                    "ok": False,
+                    "error": {
+                        "code": "budget_exhausted",
+                        "recoverable": True,
+                        "message": "No further lookups are available; answer with what you have.",
+                    },
+                }))
+                continue
+
+            calls_left -= 1
+            outcome = _post_tool_call(http, request, call, settings)
+
+            if not outcome.get("ok") and not outcome["error"].get("recoverable", True):
+                raise ToolTransportError(outcome["error"]["code"])
+
+            messages.append(_tool_message(call.id, outcome))
+
+    # Rounds exhausted. One final call WITHOUT tools, so the model is forced to
+    # produce prose instead of asking for a lookup we would have nothing to
+    # answer with — otherwise a turn that used its last round on a tool call
+    # returns no text at all, and the user sees a generic error for what was
+    # actually a working conversation.
+    return complete(client, model, messages, settings).content or ""
+
+
+def _assistant_message(reply) -> dict:
+    return {
+        "role": "assistant",
+        "content": reply.content,
+        "tool_calls": [
+            {
+                "id": call.id,
+                "type": "function",
+                "function": {"name": call.function.name, "arguments": call.function.arguments},
+            }
+            for call in reply.tool_calls
+        ],
+    }
+
+
+def _tool_message(call_id: str, body: dict) -> dict:
+    return {"role": "tool", "tool_call_id": call_id, "content": json.dumps(body)}
+
+
+def _post_tool_call(http: httpx.Client, request: OpenAIRequest, call, settings: Settings) -> dict:
+    grant = request.tool_grant
+
+    try:
+        arguments = json.loads(call.function.arguments or "{}")
+    except json.JSONDecodeError:
+        # The model produced something that is not JSON. Recoverable: it gets
+        # told, and can correct itself on the next round.
+        return {
+            "ok": False,
+            "error": {
+                "code": "validation_error",
+                "recoverable": True,
+                "message": "Arguments must be a JSON object.",
+            },
+        }
+
+    try:
+        response = http.post(
+            grant.endpoint,
+            json={"call_id": call.id, "name": call.function.name, "arguments": arguments},
+            headers={
+                "X-Agent-Worker-Key": settings.agent_tools_worker_key,
+                "X-Agent-Grant": grant.token,
+                # Shares the turn's id with Laravel, Horizon and this worker's
+                # own lines, so one identifier ties the whole conversation
+                # together. AssignRequestContext honours a valid inbound value.
+                "X-Request-Id": request.request_id or "",
+                "Accept": "application/json",
+            },
+            timeout=settings.tool_http_timeout,
+        )
+        body = response.json()
+    except httpx.TimeoutException:
+        return _abort("timeout", "The backend did not answer in time.")
+    except (httpx.HTTPError, ValueError) as exc:
+        # Connection-level failures and unparseable bodies only. A tool call is
+        # NOT safely retryable in general: the server-side counter has already
+        # incremented, and a future mutating tool would run twice.
+        logger.warning("tool call transport failure", extra={"error": str(exc)})
+        return _abort("transport_error", "The backend could not be reached.")
+
+    if not isinstance(body, dict) or "ok" not in body:
+        return _abort("transport_error", "The backend returned an unexpected response.")
+
+    return body
+
+
+def _abort(code: str, message: str) -> dict:
+    return {"ok": False, "error": {"code": code, "recoverable": False, "message": message}}

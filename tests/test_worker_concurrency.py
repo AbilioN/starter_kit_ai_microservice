@@ -60,7 +60,7 @@ def _run_until(redis_client, settings, expected: int, timeout: float = 10.0):
     threads = [
         threading.Thread(
             target=worker._consume_loop,
-            args=(f"c{i}", settings, redis_client),
+            args=(f"c{i}", settings, redis_client, None),
             daemon=True,
         )
         for i in range(settings.worker_concurrency)
@@ -81,11 +81,11 @@ def test_different_chats_are_processed_in_parallel(settings, monkeypatch):
     """Four 0.5s calls across four different chats must finish in roughly the
     time of ONE of them, not four. Serially this took ~2s — that serialisation
     is exactly what blocked one tenant behind another."""
-    def _slow_reply(request, settings):
+    def _slow_reply(request, settings, http):
         time.sleep(0.5)
         return f"reply to {request.id}"
 
-    monkeypatch.setattr(worker, "generate_reply", _slow_reply)
+    monkeypatch.setattr(worker, "run_turn", _slow_reply)
 
     redis_client = FakeRedisClient([_raw(f"req-{i}", f"chat-{i}") for i in range(4)])
 
@@ -101,13 +101,13 @@ def test_different_chats_are_processed_in_parallel(settings, monkeypatch):
 def test_same_chat_replies_keep_their_order(settings, monkeypatch):
     """Two messages in one conversation must be answered in send order even
     though several consumers are free to pick them up."""
-    def _reply(request, settings):
+    def _reply(request, settings, http):
         # The first message is deliberately the slow one: without per-chat
         # serialisation the second reply would overtake it.
         time.sleep(0.4 if request.id == "req-a" else 0.05)
         return f"reply to {request.id}"
 
-    monkeypatch.setattr(worker, "generate_reply", _reply)
+    monkeypatch.setattr(worker, "run_turn", _reply)
 
     redis_client = FakeRedisClient([_raw("req-a", "chat-x"), _raw("req-b", "chat-x")])
 
@@ -121,13 +121,13 @@ def test_a_failing_request_does_not_kill_the_consumer(settings, monkeypatch):
     the process's life."""
     calls: list[str] = []
 
-    def _sometimes_explode(request, settings):
+    def _sometimes_explode(request, settings, http):
         calls.append(request.id)
         if request.id == "req-bad":
             raise RuntimeError("boom")
         return "ok"
 
-    monkeypatch.setattr(worker, "generate_reply", _sometimes_explode)
+    monkeypatch.setattr(worker, "run_turn", _sometimes_explode)
 
     redis_client = FakeRedisClient([_raw("req-bad", "chat-1"), _raw("req-good", "chat-2")])
 
@@ -150,7 +150,7 @@ def test_redis_failure_does_not_kill_the_consumer(settings, monkeypatch):
                 raise ConnectionError("redis went away")
             return super().pop_request(timeout)
 
-    monkeypatch.setattr(worker, "generate_reply", lambda request, settings: "ok")
+    monkeypatch.setattr(worker, "run_turn", lambda request, settings, http: "ok")
 
     redis_client = FlakyRedis([_raw("req-1", "chat-1")])
     settings_one = settings.model_copy(update={"worker_concurrency": 1})
@@ -161,11 +161,11 @@ def test_redis_failure_does_not_kill_the_consumer(settings, monkeypatch):
 
 
 def test_shutdown_stops_every_consumer(settings, monkeypatch):
-    monkeypatch.setattr(worker, "generate_reply", lambda request, settings: "ok")
+    monkeypatch.setattr(worker, "run_turn", lambda request, settings, http: "ok")
 
     redis_client = FakeRedisClient([])
     threads = [
-        threading.Thread(target=worker._consume_loop, args=(f"c{i}", settings, redis_client), daemon=True)
+        threading.Thread(target=worker._consume_loop, args=(f"c{i}", settings, redis_client, None), daemon=True)
         for i in range(settings.worker_concurrency)
     ]
     for t in threads:

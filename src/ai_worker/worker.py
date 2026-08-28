@@ -9,9 +9,11 @@ from datetime import datetime, timezone
 
 from pydantic import ValidationError
 
+import httpx
+
+from .agent_loop import run_turn
 from .config import Settings
 from .models import OpenAIRequest
-from .openai_client import generate_reply
 from .redis_client import RedisQueueClient
 
 logger = logging.getLogger(__name__)
@@ -55,7 +57,12 @@ def install_signal_handlers() -> None:
     signal.signal(signal.SIGINT, _handle_shutdown_signal)
 
 
-def handle_one(raw: str, settings: Settings, redis_client: RedisQueueClient) -> None:
+def handle_one(
+    raw: str,
+    settings: Settings,
+    redis_client: RedisQueueClient,
+    http: httpx.Client | None = None,
+) -> None:
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
@@ -65,10 +72,15 @@ def handle_one(raw: str, settings: Settings, redis_client: RedisQueueClient) -> 
     chat_id = data.get("chat_id") if isinstance(data, dict) else None
 
     with _chat_lock(chat_id):
-        _handle_parsed(data, settings, redis_client)
+        _handle_parsed(data, settings, redis_client, http)
 
 
-def _handle_parsed(data, settings: Settings, redis_client: RedisQueueClient) -> None:
+def _handle_parsed(
+    data,
+    settings: Settings,
+    redis_client: RedisQueueClient,
+    http: httpx.Client | None = None,
+) -> None:
     try:
         request = OpenAIRequest.model_validate(data)
     except ValidationError as exc:
@@ -85,7 +97,10 @@ def _handle_parsed(data, settings: Settings, redis_client: RedisQueueClient) -> 
         return
 
     try:
-        reply = generate_reply(request, settings)
+        # run_turn short-circuits to the pre-4.11 single call when the payload
+        # carries no tools, so this is the same behaviour for every agent that
+        # has none attached.
+        reply = run_turn(request, settings, http or httpx.Client())
         redis_client.push_response({
             "id": request.id,
             "chat_id": request.chat_id,
@@ -109,7 +124,12 @@ def _handle_parsed(data, settings: Settings, redis_client: RedisQueueClient) -> 
         })
 
 
-def _consume_loop(name: str, settings: Settings, redis_client: RedisQueueClient) -> None:
+def _consume_loop(
+    name: str,
+    settings: Settings,
+    redis_client: RedisQueueClient,
+    http: httpx.Client | None = None,
+) -> None:
     """One consumer. Several of these run concurrently, each blocking on its own
     BRPOP against the same list — Redis hands each queued request to exactly one
     of them, so no dispatcher or work-splitting is needed."""
@@ -130,7 +150,7 @@ def _consume_loop(name: str, settings: Settings, redis_client: RedisQueueClient)
             continue
 
         try:
-            handle_one(raw, settings, redis_client)
+            handle_one(raw, settings, redis_client, http)
         except Exception:
             # handle_one already handles the expected failures; this is the
             # last line of defence so one bad request cannot take a consumer
@@ -177,10 +197,15 @@ def run(settings: Settings, redis_client: RedisQueueClient) -> None:
         },
     )
 
+    # One keep-alive client for the whole process, shared by the consumers:
+    # httpx.Client is thread-safe, and a fresh connection per tool call would
+    # add a handshake to every lookup.
+    http = httpx.Client(timeout=settings.tool_http_timeout)
+
     threads = [
         threading.Thread(
             target=_consume_loop,
-            args=(f"consumer-{i + 1}", settings, redis_client),
+            args=(f"consumer-{i + 1}", settings, redis_client, http),
             name=f"consumer-{i + 1}",
             daemon=True,
         )
@@ -213,5 +238,7 @@ def run(settings: Settings, redis_client: RedisQueueClient) -> None:
         thread.join(timeout=settings.openai_timeout_seconds + settings.brpop_timeout_seconds + 5)
 
     heartbeat.join(timeout=settings.heartbeat_interval_seconds + 1)
+
+    http.close()
 
     logger.info("worker stopped")

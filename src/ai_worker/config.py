@@ -69,6 +69,24 @@ class Settings(BaseSettings):
     heartbeat_interval_seconds: int = 10
     heartbeat_ttl_seconds: int = 45
 
+    # --- Agent tools (roadmap 4.11) -------------------------------------
+    #
+    # The shared secret presented on every tool callback. Must match
+    # starter_kit_backend's AGENT_TOOLS_WORKER_KEY exactly. Empty on both
+    # sides is the shipped default: Laravel then sends no `tools` key, this
+    # worker takes the no-tools path, and a turn is byte-identical to one
+    # from before agent tools existed.
+    agent_tools_worker_key: str = ""
+
+    # Wall-clock ceiling for one turn. A budget counted only in calls does
+    # not bound a turn whose tools are each slow.
+    turn_budget_seconds: float = 90.0
+
+    # Per tool call. Deliberately short: the backend query behind it is a
+    # local round trip, so anything near this is a symptom rather than a
+    # slow answer worth waiting for.
+    tool_http_timeout: float = 10.0
+
 
 def load_settings() -> Settings:
     return Settings()

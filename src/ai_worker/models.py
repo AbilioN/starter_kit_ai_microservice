@@ -8,6 +8,33 @@ class HistoryMessage(BaseModel):
     content: str
 
 
+class ToolFunction(BaseModel):
+    name: str
+    description: str
+    parameters: dict
+
+
+class ToolSpec(BaseModel):
+    """One entry of the OpenAI `tools` array, built server-side from the
+    tenant's catalogue. Passed through verbatim — this worker never edits,
+    filters or adds to it."""
+
+    type: Literal["function"] = "function"
+    function: ToolFunction
+
+
+class ToolGrant(BaseModel):
+    """The one-turn credential. An opaque token plus where to spend it.
+
+    Deliberately carries no claims: the tenant, the actor and this turn's
+    tool allowlist all live server-side. This worker cannot read them, and
+    therefore cannot be talked into changing them."""
+
+    token: str
+    endpoint: str
+    expires_at: str
+
+
 class OpenAIRequest(BaseModel):
     """
     Mirrors the $requestData array built by ProcessOpenAIRequest::handle()
@@ -46,6 +73,20 @@ class OpenAIRequest(BaseModel):
     assistant_description: str | None = None
 
     history: list[HistoryMessage] = []
+
+    # --- Agent tools (roadmap 4.11) -------------------------------------
+    #
+    # ABSENT, not empty, when this agent has no tools — Laravel omits the key
+    # entirely. The distinction is load-bearing: `tools=[]` is not the same
+    # request to the OpenAI API as no `tools` parameter at all, and "no tools"
+    # must reproduce today's behaviour exactly.
+    tools: list[ToolSpec] | None = None
+    tool_grant: ToolGrant | None = None
+
+    # Sent by Laravel rather than configured here, so the two sides cannot
+    # drift. Defaults match config/agent_tools.php.
+    max_tool_calls: int = 6
+    max_rounds: int = 3
 
 
 class OpenAIResponse(BaseModel):

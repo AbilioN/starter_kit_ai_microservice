@@ -18,6 +18,11 @@ _RETRYABLE_ERRORS = (
 
 
 def _build_system_prompt(request: OpenAIRequest) -> str:
+    # When the agent has tools, Laravel has already composed persona + tool
+    # block into system_prompt, so this returns it whole. The name/description
+    # fallback below therefore only fires for tool-less agents — which is why
+    # Laravel applies its own copy of it before composing (see
+    # ProcessOpenAIRequest::composeSystemPrompt).
     if request.system_prompt:
         return request.system_prompt
     if request.assistant_name:
@@ -25,34 +30,70 @@ def _build_system_prompt(request: OpenAIRequest) -> str:
     return DEFAULT_SYSTEM_PROMPT
 
 
-def _build_messages(request: OpenAIRequest) -> list[dict]:
+def build_messages(request: OpenAIRequest) -> list[dict]:
     messages: list[dict] = [{"role": "system", "content": _build_system_prompt(request)}]
     messages.extend(h.model_dump() for h in request.history)
     messages.append({"role": "user", "content": request.message})
     return messages
 
 
-def _call_openai(client: openai.OpenAI, model: str, messages: list[dict], timeout: float, max_retries: int) -> str:
+def build_client(request: OpenAIRequest, settings: Settings) -> openai.OpenAI:
+    """
+    A fresh client per request rather than one global client — cheap, and
+    necessary since `api_key` may differ per tenant (BYOK, resolved server-side
+    by Laravel).
+    """
+    return openai.OpenAI(api_key=request.api_key or settings.openai_api_key)
+
+
+def resolve_model(request: OpenAIRequest, settings: Settings) -> str:
+    """Agent profile -> tenant BYOK default -> this worker's own .env."""
+    return request.model or settings.openai_model
+
+
+def complete(
+    client: openai.OpenAI,
+    model: str,
+    messages: list[dict],
+    settings: Settings,
+    tools: list[dict] | None = None,
+):
+    """
+    One OpenAI round, with retries, returning the whole message.
+
+    `tools` is OMITTED from the call when None rather than sent as null or as
+    an empty list: an empty list is not the same request, and "this agent has
+    no tools" must reproduce the pre-4.11 behaviour byte for byte.
+    """
+    kwargs: dict = {
+        "model": model,
+        "messages": messages,
+        "timeout": settings.openai_timeout_seconds,
+    }
+
+    if tools:
+        kwargs["tools"] = tools
+        kwargs["tool_choice"] = "auto"
+
     retrying = Retrying(
         reraise=True,
-        stop=stop_after_attempt(max_retries),
+        stop=stop_after_attempt(settings.openai_max_retries),
         wait=wait_exponential(multiplier=1, min=1, max=10),
         retry=retry_if_exception_type(_RETRYABLE_ERRORS),
     )
-    response = retrying(client.chat.completions.create, model=model, messages=messages, timeout=timeout)
-    return response.choices[0].message.content or ""
+
+    response = retrying(client.chat.completions.create, **kwargs)
+    return response.choices[0].message
 
 
 def generate_reply(request: OpenAIRequest, settings: Settings) -> str:
-    """
-    Constructs a fresh OpenAI client per request rather than reusing one
-    global client — cheap, and necessary since `api_key` may differ per
-    tenant (BYOK, resolved server-side by Laravel).
-    """
-    api_key = request.api_key or settings.openai_api_key
-    model = request.model or settings.openai_model
-    messages = _build_messages(request)
+    """The no-tools path. Unchanged behaviour, and the only path taken when an
+    agent has no tools attached."""
+    message = complete(
+        build_client(request, settings),
+        resolve_model(request, settings),
+        build_messages(request),
+        settings,
+    )
 
-    client = openai.OpenAI(api_key=api_key)
-
-    return _call_openai(client, model, messages, settings.openai_timeout_seconds, settings.openai_max_retries)
+    return message.content or ""
