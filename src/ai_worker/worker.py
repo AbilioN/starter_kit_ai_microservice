@@ -14,11 +14,14 @@ import httpx
 from .agent_loop import run_turn
 from .config import Settings
 from .models import OpenAIRequest
+from .provider_errors import TRANSIENT_REPLY, classify
 from .redis_client import RedisQueueClient
 
 logger = logging.getLogger(__name__)
 
-ERROR_REPLY = "Sorry, I encountered an error processing your request. Please try again later."
+# Kept as a name so the validation path below still reads clearly; the
+# provider-failure path picks its reply from provider_errors.classify().
+ERROR_REPLY = TRANSIENT_REPLY
 
 _shutdown = threading.Event()
 
@@ -96,32 +99,78 @@ def _handle_parsed(
             })
         return
 
+    # ONLY the provider call is inside this try, and that is load-bearing.
+    # Delivery and bookkeeping are Redis, and a Redis exception reaching
+    # classify() is wrong twice over: it is not a provider failure, and
+    # redis-py exports a class literally named AuthenticationError, which the
+    # name-based branch would read as the AI provider refusing this workspace.
+    # A wrong REDIS_PASSWORD would have degraded the AI health check.
     try:
         # run_turn short-circuits to the pre-4.11 single call when the payload
         # carries no tools, so this is the same behaviour for every agent that
         # has none attached.
         reply = run_turn(request, settings, http or httpx.Client())
-        redis_client.push_response({
-            "id": request.id,
-            "chat_id": request.chat_id,
-            "user_id": request.user_id,
-            "response": reply,
-        })
-        logger.info(
-            "request processed",
-            extra={"id": request.id, "chat_id": request.chat_id, "request_id": request.request_id},
-        )
-    except Exception:
+    except Exception as exc:
+        # Two very different failures used to reach the person in the chat as
+        # the same sentence. "Please try again later" is right for a timeout
+        # and a lie for an exhausted credit balance — and the lie is what let a
+        # real outage run for hours looking like a glitch, with every health
+        # probe green because the plumbing was fine.
+        outcome = classify(exc)
+
         logger.exception(
             "OpenAI call failed",
-            extra={"id": request.id, "request_id": request.request_id},
+            extra={
+                "id": request.id,
+                "request_id": request.request_id,
+                "tenant_id": request.tenant_id,
+                "code": outcome.code,
+                "unrecoverable": outcome.unrecoverable,
+            },
         )
+
+        if outcome.unrecoverable:
+            redis_client.record_provider_error(request.tenant_id, {
+                "code": outcome.code,
+                "detail": outcome.detail,
+                "at": datetime.now(timezone.utc).isoformat(),
+            })
+
         redis_client.push_response({
             "id": request.id,
             "chat_id": request.chat_id,
             "user_id": request.user_id,
-            "response": ERROR_REPLY,
+            "response": outcome.reply,
         })
+        return
+
+    redis_client.push_response({
+        "id": request.id,
+        "chat_id": request.chat_id,
+        "user_id": request.user_id,
+        "response": reply,
+    })
+
+    # A call that worked is the only honest all-clear for a previously recorded
+    # unrecoverable failure — but it is bookkeeping, not delivery. In the same
+    # try as the push above, one dropped socket on this DELETE fell into the
+    # handler and pushed a SECOND, contradictory "try again later" into a chat
+    # that had just been answered correctly; ProcessOpenAIResponse does not
+    # dedupe on request id, so the user saw both. Wrapped the way
+    # _heartbeat_loop already wraps its own write.
+    try:
+        redis_client.clear_provider_error(request.tenant_id)
+    except Exception:
+        logger.warning(
+            "could not clear the provider-error flag",
+            extra={"id": request.id, "tenant_id": request.tenant_id},
+            exc_info=True,
+        )
+
+    logger.info(
+        "request processed",
+        extra={"id": request.id, "chat_id": request.chat_id, "request_id": request.request_id},
+    )
 
 
 def _consume_loop(

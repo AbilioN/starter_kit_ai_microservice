@@ -50,6 +50,12 @@ def run_turn(request: OpenAIRequest, settings: Settings, http: httpx.Client) -> 
     calls_left = request.max_tool_calls
     deadline = time.monotonic() + settings.turn_budget_seconds
 
+    # Whether ANY lookup actually returned this turn. It changes what the model
+    # should be told when the budget runs out: "you have some of the picture"
+    # and "you have none of it" are different instructions, and conflating them
+    # is how a turn ends in a confident invention.
+    any_tool_succeeded = False
+
     for round_number in range(1, request.max_rounds + 1):
         reply = complete(client, model, messages, settings, tools=tools)
 
@@ -69,12 +75,26 @@ def run_turn(request: OpenAIRequest, settings: Settings, http: httpx.Client) -> 
 
         for call in reply.tool_calls:
             if calls_left <= 0 or time.monotonic() > deadline:
+                # "Answer with what you have" is sound advice when something
+                # was retrieved and dangerous when nothing was. Seen for real
+                # on 2026-09-05: a slow local model spent the whole budget on
+                # its FIRST completion, so the very first tool call was refused
+                # here, and the model — told to answer with what it had —
+                # cheerfully reported that the workspace had no custom fields.
+                # It had three. A wrong answer delivered confidently is worse
+                # than an error.
                 messages.append(_tool_message(call.id, {
                     "ok": False,
                     "error": {
                         "code": "budget_exhausted",
                         "recoverable": True,
-                        "message": "No further lookups are available; answer with what you have.",
+                        "message": (
+                            "No further lookups are available; answer with what you have."
+                            if any_tool_succeeded else
+                            "No lookup could be performed, so you have no data for this "
+                            "question. Say that you could not retrieve the information "
+                            "and do not guess an answer."
+                        ),
                     },
                 }))
                 continue
@@ -84,6 +104,9 @@ def run_turn(request: OpenAIRequest, settings: Settings, http: httpx.Client) -> 
 
             if not outcome.get("ok") and not outcome["error"].get("recoverable", True):
                 raise ToolTransportError(outcome["error"]["code"])
+
+            if outcome.get("ok"):
+                any_tool_succeeded = True
 
             messages.append(_tool_message(call.id, outcome))
 

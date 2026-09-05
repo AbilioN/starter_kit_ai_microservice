@@ -7,6 +7,51 @@ services:
     networks:
       - starter_kit_backend_starter_kit_backend_network
 
+  # A model on this machine, for developing against without a per-token bill.
+  #
+  # Behind a profile, so it is opt-in: the image plus a 4-bit 7B is several
+  # gigabytes, and a fresh clone must not start downloading that because
+  # somebody typed `docker compose up`. Start it deliberately:
+  #
+  #   docker compose --profile local-ai up -d
+  #   docker compose exec ollama ollama pull qwen2.5:3b-instruct-q4_K_M
+  #
+  # Then point the worker at it — OPENAI_BASE_URL=http://ollama:11434/v1 and
+  # OPENAI_MODEL_OVERRIDE=<model> in .env — and rebuild it, because this worker
+  # BAKES its source into the image (`COPY src/`, no bind mount), so `restart`
+  # keeps running the old code.
+  #
+  # On CPU, derive a model with `PARAMETER num_thread <half your cores>` first.
+  # That is not tuning: llama.cpp busy-spins at a barrier between layers, so
+  # giving it every core leaves nothing to run the OS, Ollama's own server and
+  # the rest of this stack, and every barrier collapses. Measured on a Core
+  # Ultra 7 258V — 8 threads 0.27 tok/s, 4 threads 9.69. It has to be in a
+  # Modelfile because /v1/chat/completions has no num_thread field. README has
+  # the recipe under "Speed: do not give it all the cores".
+  #
+  # Ollama serves an OpenAI-compatible /v1/chat/completions, tool calling
+  # included, so nothing in the agent changes: same SDK, same retry policy,
+  # same tool loop, same one-turn grant.
+  ollama:
+    image: ollama/ollama:latest
+    container_name: starter_kit_ollama
+    profiles: ["local-ai"]
+    restart: unless-stopped
+    volumes:
+      # Named volume, so pulled weights survive a container rebuild. Re-pulling
+      # several gigabytes because an image changed is the kind of friction that
+      # makes people go back to the paid API.
+      - ollama_models:/root/.ollama
+    # Not published to the host by default: the only thing that needs it is the
+    # worker, on the shared network. Uncomment to poke at it with curl.
+    # ports:
+    #   - "11434:11434"
+    networks:
+      - starter_kit_backend_starter_kit_backend_network
+
+volumes:
+  ollama_models:
+
 # Joins the starter_kit_backend stack's existing network (declared there as
 # `starter_kit_backend_network`, Compose-prefixed at runtime to
 # `starter_kit_backend_starter_kit_backend_network`) so this container can

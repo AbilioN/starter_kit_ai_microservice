@@ -21,6 +21,8 @@ class FakeRedisClient:
         self._pop_lock = threading.Lock()
         self.pushed: list[dict] = []
         self._push_lock = threading.Lock()
+        self.provider_errors: list[dict] = []
+        self.provider_errors_cleared = 0
 
     def pop_request(self, timeout: int) -> str | None:
         with self._pop_lock:
@@ -32,6 +34,17 @@ class FakeRedisClient:
     def push_response(self, payload: dict) -> None:
         with self._push_lock:
             self.pushed.append(payload)
+
+    # Part of the RedisQueueClient contract since 2026-09-05: the worker records
+    # an unrecoverable provider refusal so the Laravel health check can see a
+    # billing outage, and clears it on the next success.
+    def record_provider_error(self, tenant_id, payload: dict) -> None:
+        with self._push_lock:
+            self.provider_errors.append({**payload, "_tenant": tenant_id})
+
+    def clear_provider_error(self, tenant_id) -> None:
+        with self._push_lock:
+            self.provider_errors_cleared += 1
 
 
 @pytest.fixture(autouse=True)

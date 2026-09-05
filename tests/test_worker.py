@@ -10,9 +10,21 @@ from ai_worker.models import OpenAIRequest
 class FakeRedisClient:
     def __init__(self):
         self.pushed: list[dict] = []
+        self.provider_errors: list[dict] = []
+        self.provider_errors_cleared = 0
 
     def push_response(self, payload: dict) -> None:
         self.pushed.append(payload)
+
+    # Part of the RedisQueueClient contract since 2026-09-05: the worker records
+    # an unrecoverable provider refusal so the Laravel health check can see a
+    # billing outage, and clears it on the next success. Recorded rather than
+    # ignored, so a test can assert which of the two happened.
+    def record_provider_error(self, tenant_id, payload: dict) -> None:
+        self.provider_errors.append({**payload, "_tenant": tenant_id})
+
+    def clear_provider_error(self, tenant_id) -> None:
+        self.provider_errors_cleared += 1
 
 
 @pytest.fixture

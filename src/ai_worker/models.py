@@ -67,6 +67,12 @@ class OpenAIRequest(BaseModel):
     model: str | None = None
     system_prompt: str | None = None
 
+    # An OpenAI-compatible endpoint for THIS tenant, so a workspace can be
+    # pointed at a self-hosted model without the worker knowing anything about
+    # it. Same fallback chain as the two above: request -> this worker's .env
+    # -> the SDK's default.
+    base_url: str | None = None
+
     # Used to build a default system prompt when no explicit
     # system_prompt override is set.
     assistant_name: str | None = None

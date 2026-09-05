@@ -50,6 +50,55 @@ class RedisQueueClient:
             json.dumps(payload),
         )
 
+    def record_provider_error(self, tenant_id: str | None, payload: dict) -> None:
+        """
+        Remember that the provider refused for a reason nobody here can retry
+        away, so the Laravel health check can say so and alerting can page
+        somebody. Without this the outage is invisible: the queues stay empty,
+        the heartbeat stays fresh, and every probe reads healthy.
+
+        ## Why a hash, keyed by tenant
+
+        The credential and the endpoint are resolved PER TENANT (BYOK, from
+        `infrastructure_providers`), so "the provider is refusing" is a fact
+        about one workspace, not about this installation. One flat key made the
+        two indistinguishable and broke it in both directions: a single shared
+        `openai_requests` list drained by four threads meant any other tenant's
+        next success DELETEd the key milliseconds after an exhausted BYOK
+        balance set it — a five-minute health sweep would essentially never see
+        it — while one tenant's typo'd key degraded readiness for a platform
+        that was healthy for everyone else, with nothing in the payload to say
+        whose.
+
+        One field per tenant answers both, and gives the operator the thing the
+        old shape could not: which workspace to contact.
+        """
+        key = self._settings.provider_error_key
+
+        self._client.hset(key, self._scope(tenant_id), json.dumps(payload))
+        # Refreshed on every write. A safety net for an entry no success ever
+        # clears — a tenant that stops sending traffic entirely — not the
+        # primary way one goes away.
+        self._client.expire(key, self._settings.provider_error_ttl_seconds)
+
+        logger.error(
+            "provider error recorded",
+            extra={"code": payload.get("code"), "tenant_id": tenant_id},
+        )
+
+    def clear_provider_error(self, tenant_id: str | None) -> None:
+        """A successful call is the only honest all-clear — for THAT tenant.
+
+        Clearing globally is what let a healthy tenant's traffic erase a broken
+        tenant's outage."""
+        self._client.hdel(self._settings.provider_error_key, self._scope(tenant_id))
+
+    @staticmethod
+    def _scope(tenant_id: str | None) -> str:
+        """A single-tenant install, or a payload written before the field
+        existed, still needs somewhere to put its one answer."""
+        return tenant_id or "_default"
+
     def push_response(self, payload: dict) -> None:
         self._client.lpush(self._settings.redis_response_queue, json.dumps(payload))
         logger.info("pushed response", extra={"id": payload.get("id")})
