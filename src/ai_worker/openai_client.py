@@ -1,4 +1,5 @@
 import logging
+import time
 
 import openai
 from tenacity import Retrying, retry_if_exception_type, stop_after_attempt, wait_exponential
@@ -99,20 +100,71 @@ def build_client(request: OpenAIRequest, settings: Settings) -> openai.OpenAI:
     )
 
 
-def resolve_model(request: OpenAIRequest, settings: Settings) -> str:
+# Per endpoint: which model names it serves, and when that was last asked.
+# Module-level and shared by every consumer thread on purpose: it is a cache
+# of a fact about an endpoint, not turn state. A race costs one extra listing.
+_served_models: dict[str, tuple[float, frozenset[str]]] = {}
+SERVED_MODELS_TTL_SECONDS = 300.0
+
+
+def served_models(client: openai.OpenAI) -> frozenset[str] | None:
+    """
+    The model names this endpoint answers to, or None when it cannot say.
+
+    Cached per base_url for a few minutes: the list changes when an operator
+    pulls a model, not per message. Ollama names a model `name:latest` and
+    answers to the bare `name` too, so both spellings are included.
+    """
+    now = time.monotonic()
+
+    try:
+        key = str(client.base_url)
+        cached = _served_models.get(key)
+
+        if cached and now - cached[0] < SERVED_MODELS_TTL_SECONDS:
+            return cached[1]
+
+        ids = [model.id for model in client.models.list(timeout=5)]
+    except Exception as exc:  # noqa: BLE001 - any failure means "cannot say"
+        logger.warning("could not list the endpoint's models", extra={"error": str(exc)})
+        return None
+
+    names = frozenset(ids) | frozenset(i.removesuffix(":latest") for i in ids)
+    _served_models[key] = (now, names)
+    return names
+
+
+def resolve_model(
+    request: OpenAIRequest,
+    settings: Settings,
+    client: openai.OpenAI | None = None,
+) -> str:
     """
     Agent profile -> tenant BYOK default -> this worker's own .env.
 
-    Unless OPENAI_MODEL_OVERRIDE is set, which wins over all three. That is an
-    inversion of the normal precedence and it is on purpose: model names belong
-    to an endpoint, so a profile pinned to `gpt-4o-mini` cannot be served by a
-    local Ollama whatever the operator intended. Off by default, so production
-    keeps the operator's per-agent choice.
-    """
-    if settings.openai_model_override:
-        return settings.openai_model_override
+    OPENAI_MODEL_OVERRIDE replaces the result when the endpoint cannot serve
+    it: model names belong to an endpoint, so a profile pinned to
+    `gpt-4o-mini` cannot be served by a local Ollama whatever the operator
+    intended. Off by default, so production keeps the per-agent choice.
 
-    return request.model or settings.openai_model
+    Given the client, the override applies ONLY to a model the endpoint does
+    not serve. That is what lets one local Ollama run the panel helper on a 7B
+    model while every other agent, pinned to an OpenAI name, falls back to the
+    3B — and what keeps an operator's deliberate choice of a local model from
+    being silently swapped. When the endpoint cannot list its models, the
+    override wins as before.
+    """
+    wanted = request.model or settings.openai_model
+
+    if not settings.openai_model_override:
+        return wanted
+
+    if client is not None and wanted:
+        served = served_models(client)
+        if served is not None and wanted in served:
+            return wanted
+
+    return settings.openai_model_override
 
 
 def complete(
@@ -153,9 +205,10 @@ def complete(
 def generate_reply(request: OpenAIRequest, settings: Settings) -> str:
     """The no-tools path. Unchanged behaviour, and the only path taken when an
     agent has no tools attached."""
+    client = build_client(request, settings)
     message = complete(
-        build_client(request, settings),
-        resolve_model(request, settings),
+        client,
+        resolve_model(request, settings, client),
         build_messages(request),
         settings,
     )

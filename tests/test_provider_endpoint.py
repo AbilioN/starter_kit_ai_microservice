@@ -110,3 +110,67 @@ def test_the_model_override_wins_so_a_local_endpoint_is_not_asked_for_gpt_4o():
         _request(model="gpt-4o-mini"),
         _settings(openai_model_override="qwen2.5-3b-local"),
     ) == "qwen2.5-3b-local"
+
+
+class _ListingClient:
+    """Stands in for openai.OpenAI: only what served_models() touches."""
+
+    def __init__(self, ids, base_url="http://ollama:11434/v1/", fail=False):
+        self.base_url = base_url
+        self.calls = 0
+        self._ids = ids
+        self._fail = fail
+        outer = self
+
+        class _Models:
+            def list(self, timeout=None):
+                outer.calls += 1
+                if outer._fail:
+                    raise RuntimeError("connection refused")
+                return [type("M", (), {"id": i})() for i in outer._ids]
+
+        self.models = _Models()
+
+
+@pytest.fixture(autouse=True)
+def _clear_served_models_cache():
+    from ai_worker import openai_client
+
+    openai_client._served_models.clear()
+    yield
+    openai_client._served_models.clear()
+
+
+def test_the_override_keeps_a_model_the_endpoint_serves():
+    # One local Ollama, two agents: the panel helper asks for the 7B it serves,
+    # every other agent asks for gpt-4o-mini, which it does not. Only the
+    # second must be replaced.
+    client = _ListingClient(["qwen2.5-7b-local:latest", "qwen2.5-3b-local:latest"])
+    settings = _settings(openai_model_override="qwen2.5-3b-local")
+
+    assert resolve_model(_request(model="qwen2.5-7b-local"), settings, client) == "qwen2.5-7b-local"
+    assert resolve_model(_request(model="gpt-4o-mini"), settings, client) == "qwen2.5-3b-local"
+
+
+def test_the_endpoints_model_list_is_asked_once_per_endpoint():
+    client = _ListingClient(["qwen2.5-7b-local:latest"])
+    settings = _settings(openai_model_override="qwen2.5-3b-local")
+
+    for _ in range(3):
+        resolve_model(_request(model="qwen2.5-7b-local"), settings, client)
+
+    assert client.calls == 1
+
+
+def test_when_the_endpoint_cannot_list_its_models_the_override_wins():
+    client = _ListingClient([], fail=True)
+    settings = _settings(openai_model_override="qwen2.5-3b-local")
+
+    assert resolve_model(_request(model="qwen2.5-7b-local"), settings, client) == "qwen2.5-3b-local"
+
+
+def test_without_an_override_the_endpoint_is_never_asked():
+    client = _ListingClient(["anything"])
+
+    assert resolve_model(_request(model="gpt-4o-mini"), _settings(), client) == "gpt-4o-mini"
+    assert client.calls == 0

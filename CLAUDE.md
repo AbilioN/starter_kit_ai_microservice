@@ -6,7 +6,7 @@ loop, and pushes the reply back onto a second Redis list. The Laravel backend
 (`starter_kit_backend`) is the only thing on the other end of both lists.
 
 There is no HTTP server here, no database, and no framework. The whole service is
-`src/ai_worker/`, nine modules and about 1,300 lines. Everything this worker
+`src/ai_worker/`, ten modules and about 1,300 lines. Everything this worker
 needs in order to answer one message — which credential, which endpoint, which
 model, the persona, the last ten messages, this turn's tool list and the one-turn
 credential to call them with — arrives inside the request payload. It resolves
@@ -50,6 +50,7 @@ src/ai_worker/
   worker.py          consumer threads, per-chat ordering, the heartbeat thread
   agent_loop.py      one tool-calling turn: rounds, budgets, the callback into Laravel
   openai_client.py   client construction, model resolution, one retried round
+  text_tool_calls.py a tool call a small model wrote as text, recovered only when unmistakable
   provider_errors.py telling a transient failure apart from one nobody can retry away
   logging_config.py  the two formatters
 tests/               pytest, one file per concern
@@ -242,6 +243,15 @@ error aborts the turn as `ToolTransportError`; a recoverable one is handed back 
 the model as a tool message so it can correct itself
 (`src/ai_worker/agent_loop.py:105-111`).
 
+**A tool call written as text is recovered, narrowly** (`src/ai_worker/text_tool_calls.py`,
+2026-12-08). qwen2.5 7B on Ollama sometimes answers with the literal text
+`get_help("roles")` instead of a tool call, and once that line sits in the history the
+next turn copies it. The loop treats such a reply as a call only when the whole reply is
+one call, the name is one of this turn's tools and every argument is a literal
+(`ast.literal_eval`, never `eval`); it then goes through the same grant, allowlist,
+schema and permission checks as a real call, so recovery adds no capability. Anything
+else stays the reply it is.
+
 **A tool call is not retried.** Connection-level failures return
 `recoverable: false` (`src/ai_worker/agent_loop.py:175-180`) because the server-side
 call counter has already incremented and a future mutating tool would run twice.
@@ -344,14 +354,22 @@ as the AI provider refusing a workspace.
 
 ### Model resolution, and the one inversion
 
-`resolve_model` (`src/ai_worker/openai_client.py:102-115`) is agent profile → tenant
-BYOK default → this worker's `OPENAI_MODEL`, **unless `OPENAI_MODEL_OVERRIDE` is set,
-which wins over all three.** That inversion is deliberate: model names are namespaced
-by endpoint, so a profile pinned to `gpt-4o-mini` is meaningful against
-api.openai.com and a guaranteed 404 against an Ollama with one 3B model pulled. It is
-off by default so production keeps the operator's per-agent choice, and it is
-deliberately not tied to `OPENAI_BASE_URL` being set, since a self-hosted endpoint in
-production may well serve the exact names the profiles ask for.
+`resolve_model` (`src/ai_worker/openai_client.py`) is agent profile → tenant
+BYOK default → this worker's `OPENAI_MODEL`, **and `OPENAI_MODEL_OVERRIDE` replaces
+that result whenever the endpoint does not serve it.** That inversion is deliberate:
+model names are namespaced by endpoint, so a profile pinned to `gpt-4o-mini` is
+meaningful against api.openai.com and a guaranteed 404 against an Ollama with one 3B
+model pulled. It is off by default so production keeps the operator's per-agent
+choice, and it is deliberately not tied to `OPENAI_BASE_URL` being set, since a
+self-hosted endpoint in production may well serve the exact names the profiles ask
+for.
+
+**It replaces only a model the endpoint cannot serve** (since 2026-12-08). The worker
+asks the endpoint's `/v1/models` once per `base_url` and caches the answer for five
+minutes; a requested model on that list is kept. That is what lets one local Ollama
+run the panel helper on `qwen2.5-7b-local` while every agent pinned to an OpenAI name
+falls back to the 3B — before, the override swapped the helper's 7B too. If the
+listing fails, the override wins, exactly as it always did.
 
 Laravel applies the mirror image of the same reasoning: when the tenant named its own
 `base_url`, the provider row's `model` outranks the agent profile's

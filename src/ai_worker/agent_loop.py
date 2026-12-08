@@ -16,6 +16,7 @@ import time
 
 import httpx
 
+from . import text_tool_calls
 from .config import Settings
 from .models import OpenAIRequest
 from .openai_client import build_client, build_messages, complete, resolve_model
@@ -35,15 +36,16 @@ class ToolTransportError(Exception):
 def run_turn(request: OpenAIRequest, settings: Settings, http: httpx.Client) -> str:
     if not request.tools or request.tool_grant is None:
         # Exactly the pre-4.11 path.
+        client = build_client(request, settings)
         return complete(
-            build_client(request, settings),
-            resolve_model(request, settings),
+            client,
+            resolve_model(request, settings, client),
             build_messages(request),
             settings,
         ).content or ""
 
     client = build_client(request, settings)
-    model = resolve_model(request, settings)
+    model = resolve_model(request, settings, client)
     messages = build_messages(request)
     tools = [tool.model_dump() for tool in request.tools]
 
@@ -58,22 +60,35 @@ def run_turn(request: OpenAIRequest, settings: Settings, http: httpx.Client) -> 
 
     for round_number in range(1, request.max_rounds + 1):
         reply = complete(client, model, messages, settings, tools=tools)
+        calls = list(reply.tool_calls or [])
 
-        if not reply.tool_calls:
-            return reply.content or ""
+        if not calls:
+            # A small local model sometimes writes the call as text instead
+            # (see text_tool_calls). Recovered, it takes the same path as a
+            # real call; otherwise the text is the reply.
+            calls = text_tool_calls.recover(reply.content, request.tools, round_number)
+            if not calls:
+                return reply.content or ""
+            logger.warning(
+                "recovered a tool call the model wrote as text",
+                extra={"round": round_number, "tools": [c.function.name for c in calls], "request_id": request.request_id},
+            )
+            reply_content = None
+        else:
+            reply_content = reply.content
 
         logger.info(
             "agent round requested tools",
             extra={
                 "round": round_number,
-                "tools": [call.function.name for call in reply.tool_calls],
+                "tools": [call.function.name for call in calls],
                 "request_id": request.request_id,
             },
         )
 
-        messages.append(_assistant_message(reply))
+        messages.append(_assistant_message(reply_content, calls))
 
-        for call in reply.tool_calls:
+        for call in calls:
             if calls_left <= 0 or time.monotonic() > deadline:
                 # "Answer with what you have" is sound advice when something
                 # was retrieved and dangerous when nothing was. Seen for real
@@ -118,17 +133,17 @@ def run_turn(request: OpenAIRequest, settings: Settings, http: httpx.Client) -> 
     return complete(client, model, messages, settings).content or ""
 
 
-def _assistant_message(reply) -> dict:
+def _assistant_message(content: str | None, calls: list) -> dict:
     return {
         "role": "assistant",
-        "content": reply.content,
+        "content": content,
         "tool_calls": [
             {
                 "id": call.id,
                 "type": "function",
                 "function": {"name": call.function.name, "arguments": call.function.arguments},
             }
-            for call in reply.tool_calls
+            for call in calls
         ],
     }
 

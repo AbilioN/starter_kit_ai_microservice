@@ -240,3 +240,38 @@ def test_malformed_model_arguments_are_recoverable(settings, monkeypatch):
     assert agent_loop.run_turn(_request(), settings, http) == "Let me try again."
     assert http.calls == [], "nothing should reach the backend"
     assert json.loads(seen[1][-1]["content"])["error"]["code"] == "validation_error"
+
+
+def test_a_call_written_as_text_is_executed_like_a_real_one(settings, monkeypatch):
+    # qwen2.5 7B, 2026-12-08: the reply was the literal text get_help("roles").
+    help_tool = {
+        "type": "function",
+        "function": {
+            "name": "get_help",
+            "description": "Help.",
+            "parameters": {"type": "object", "properties": {"topic": {"type": "string"}}},
+        },
+    }
+    rounds = [
+        _message(content='get_help("roles")'),
+        _message(content="Go to Management > Roles."),
+    ]
+    captured = []
+
+    def _complete(client, model, messages, settings, tools=None):
+        captured.append(list(messages))
+        return rounds.pop(0)
+
+    monkeypatch.setattr(agent_loop, "complete", _complete)
+    monkeypatch.setattr(agent_loop, "build_client", lambda r, s: object())
+    http = FakeHttp([{"ok": True, "result": {"text": "Roles live under Management."}, "row_count": 1, "truncated": False}])
+
+    reply = agent_loop.run_turn(_request(tools=[help_tool]), settings, http)
+
+    assert reply == "Go to Management > Roles."
+    assert http.calls[0]["json"]["name"] == "get_help"
+    assert http.calls[0]["json"]["arguments"] == {"topic": "roles"}
+    # The history the model sees next round holds a real call, not the text.
+    assistant = captured[1][-2]
+    assert assistant["content"] is None
+    assert assistant["tool_calls"][0]["function"]["name"] == "get_help"
