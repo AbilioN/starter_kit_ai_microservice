@@ -245,12 +245,25 @@ the model as a tool message so it can correct itself
 
 **A tool call written as text is recovered, narrowly** (`src/ai_worker/text_tool_calls.py`,
 2026-12-08). qwen2.5 7B on Ollama sometimes answers with the literal text
-`get_help("roles")` instead of a tool call, and once that line sits in the history the
-next turn copies it. The loop treats such a reply as a call only when the whole reply is
-one call, the name is one of this turn's tools and every argument is a literal
-(`ast.literal_eval`, never `eval`); it then goes through the same grant, allowlist,
-schema and permission checks as a real call, so recovery adds no capability. Anything
-else stays the reply it is.
+`get_help("roles")` instead of a tool call, or names the tool in prose and puts its
+arguments in a JSON block — then tells the person to confirm a card that does not
+exist. Three shapes are recovered and nothing else: the whole reply is one call with
+literal arguments (`ast.literal_eval`, never `eval`); the whole reply is Qwen's
+`<tool_call>` JSON; or the reply holds exactly one JSON object that exactly one tool
+named in the reply accepts (required keys present, no undeclared key). The name is
+always one of this turn's tools, and a recovered call goes through the same grant,
+allowlist, schema and permission checks as a real one, so recovery adds no capability.
+A recovered call identical to one already made this turn is a description of it, not a
+new call, so a final reply restating a proposal stays the reply.
+
+**The text a model writes beside its tool calls is not sent back.** Nobody ever sees
+it, and Ollama's qwen2.5 template renders an assistant turn as its content *or* its
+calls, never both: with the text present, the model's own history shows it narrating
+and a tool result arriving from nowhere. That is the likeliest reason the 7B started
+writing its calls as prose mid-turn — in a clean conversation it called the tool
+correctly four times out of four at any temperature, and a replayed turn made a real
+call more often without the text — but the sample was small; treat it as a probable
+cause, not a proven one.
 
 **A tool call is not retried.** Connection-level failures return
 `recoverable: false` (`src/ai_worker/agent_loop.py:175-180`) because the server-side

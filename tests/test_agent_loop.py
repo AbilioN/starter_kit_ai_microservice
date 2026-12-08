@@ -275,3 +275,69 @@ def test_a_call_written_as_text_is_executed_like_a_real_one(settings, monkeypatc
     assistant = captured[1][-2]
     assert assistant["content"] is None
     assert assistant["tool_calls"][0]["function"]["name"] == "get_help"
+
+
+def _role_tool():
+    return {
+        "type": "function",
+        "function": {
+            "name": "create_role",
+            "description": "Prepare a role.",
+            "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
+        },
+    }
+
+
+def test_the_text_beside_a_tool_call_is_not_sent_back(settings, monkeypatch):
+    # Ollama's qwen2.5 template renders content OR tool calls: with the text
+    # present the model saw itself narrating, never calling.
+    rounds = [
+        _message(content="Let me count them first.", tool_calls=[_tool_call()]),
+        _message(content="You have 143 users."),
+    ]
+    captured = []
+
+    def _complete(client, model, messages, settings, tools=None):
+        captured.append(list(messages))
+        return rounds.pop(0)
+
+    monkeypatch.setattr(agent_loop, "complete", _complete)
+    monkeypatch.setattr(agent_loop, "build_client", lambda r, s: object())
+    http = FakeHttp([{"ok": True, "result": {"count": 143}, "row_count": 1, "truncated": False}])
+
+    agent_loop.run_turn(_request(), settings, http)
+
+    assistant = captured[1][-2]
+    assert assistant["content"] is None
+    assert assistant["tool_calls"][0]["function"]["name"] == "count_users"
+
+
+def test_a_reply_restating_a_call_already_made_is_the_reply(settings, monkeypatch):
+    restated = 'Preparei `create_role`:\n```json\n{"name": "Leitor"}\n```\nConfirme no cartão.'
+    rounds = [
+        _message(tool_calls=[_tool_call("create_role", '{"name": "Leitor"}')]),
+        _message(content=restated),
+    ]
+    monkeypatch.setattr(agent_loop, "complete", lambda c, m, msgs, s, tools=None: rounds.pop(0))
+    monkeypatch.setattr(agent_loop, "build_client", lambda r, s: object())
+    http = FakeHttp([{"ok": True, "result": {"status": "awaiting_confirmation"}, "row_count": 1, "truncated": False}])
+
+    reply = agent_loop.run_turn(_request(tools=[_role_tool()]), settings, http)
+
+    assert reply == restated
+    assert len(http.calls) == 1
+
+
+def test_a_call_written_as_json_in_prose_runs_and_the_model_answers_again(settings, monkeypatch):
+    rounds = [
+        _message(content='Vou chamar `create_role`.\n```json\n{"name": "Leitor"}\n```\nConfirme no cartão.'),
+        _message(content="Preparei o papel Leitor: confirme no cartão abaixo."),
+    ]
+    monkeypatch.setattr(agent_loop, "complete", lambda c, m, msgs, s, tools=None: rounds.pop(0))
+    monkeypatch.setattr(agent_loop, "build_client", lambda r, s: object())
+    http = FakeHttp([{"ok": True, "result": {"status": "awaiting_confirmation"}, "row_count": 1, "truncated": False}])
+
+    reply = agent_loop.run_turn(_request(tools=[_role_tool()]), settings, http)
+
+    assert reply == "Preparei o papel Leitor: confirme no cartão abaixo."
+    assert http.calls[0]["json"]["arguments"] == {"name": "Leitor"}

@@ -83,3 +83,65 @@ def test_only_literal_arguments_are_accepted():
 
 def test_more_positional_arguments_than_the_schema_has_is_not_a_call():
     assert text_tool_calls.recover('get_help("roles", "extra")', TOOLS, 1) == []
+
+
+ROLE_TOOLS = TOOLS + [
+    ToolSpec.model_validate({"type": "function", "function": {
+        "name": "create_role", "description": "",
+        "parameters": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}, "description": {"type": "string"}, "permissions": {"type": "array"}},
+            "required": ["name"],
+        },
+    }}),
+]
+
+# The exact reply qwen2.5 7B gave on 2026-12-08, stray tokens included: it then
+# told the person to confirm a card that did not exist.
+SEEN_ROLE_REPLY = """Vou criar a nova role `visualizador_agenda` com as permissões `appointment-read` e `appointment-read-all`. Vamos chamar `create_role` primeiro.
+
+```json
+ロン
+{"name": "visualizador_agenda", "description": "Visualizar a agenda dos outros usuários", "permissions": ["appointment-read", "appointment-read-all"]}
+ Ronaldo
+```
+Preparei a role `visualizador_agenda` com as permissões necessárias. Agora, você pode confirmar a criação dessa role no cartão."""
+
+
+def test_a_named_tools_arguments_in_a_json_block_are_recovered():
+    [call] = text_tool_calls.recover(SEEN_ROLE_REPLY, ROLE_TOOLS, 3)
+
+    assert call.function.name == "create_role"
+    assert _arguments(call) == {
+        "name": "visualizador_agenda",
+        "description": "Visualizar a agenda dos outros usuários",
+        "permissions": ["appointment-read", "appointment-read-all"],
+    }
+
+
+def test_a_name_and_arguments_object_inside_prose_is_recovered():
+    content = 'Vou usar isto:\n{"name": "get_help", "arguments": {"topic": "roles"}}'
+
+    [call] = text_tool_calls.recover(content, ROLE_TOOLS, 1)
+
+    assert (call.function.name, _arguments(call)) == ("get_help", {"topic": "roles"})
+
+
+def test_json_is_not_a_call_unless_exactly_one_named_tool_accepts_it():
+    arguments = '{"name": "visualizador", "permissions": ["appointment-read"]}'
+    # No tool named in the reply.
+    assert text_tool_calls.recover(f"Preparei:\n{arguments}", ROLE_TOOLS, 1) == []
+    # Named, but a key its schema does not declare.
+    assert text_tool_calls.recover('`create_role` {"name": "x", "colour": "red"}', ROLE_TOOLS, 1) == []
+    # Named, but a required key missing.
+    assert text_tool_calls.recover('`create_role` {"description": "x"}', ROLE_TOOLS, 1) == []
+    # Two objects: which one?
+    assert text_tool_calls.recover(f"`create_role` {arguments} {arguments}", ROLE_TOOLS, 1) == []
+    # A name that only appears inside a longer word is not a mention.
+    assert text_tool_calls.recover(f"my_create_role_notes {arguments}", ROLE_TOOLS, 1) == []
+
+
+def test_placeholders_in_a_normal_reply_are_not_json():
+    content = "O título usa {first_name} e {last_name}; confirme no cartão de `create_pdf_template`."
+
+    assert text_tool_calls.recover(content, ROLE_TOOLS, 1) == []

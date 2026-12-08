@@ -58,6 +58,11 @@ def run_turn(request: OpenAIRequest, settings: Settings, http: httpx.Client) -> 
     # is how a turn ends in a confident invention.
     any_tool_succeeded = False
 
+    # Every call made this turn, as (name, arguments). A final reply that
+    # restates one ("I prepared ```{...}```, confirm it on the card") is a
+    # description of that call, not a request to make it again.
+    made: set[tuple[str, str]] = set()
+
     for round_number in range(1, request.max_rounds + 1):
         reply = complete(client, model, messages, settings, tools=tools)
         calls = list(reply.tool_calls or [])
@@ -66,16 +71,16 @@ def run_turn(request: OpenAIRequest, settings: Settings, http: httpx.Client) -> 
             # A small local model sometimes writes the call as text instead
             # (see text_tool_calls). Recovered, it takes the same path as a
             # real call; otherwise the text is the reply.
-            calls = text_tool_calls.recover(reply.content, request.tools, round_number)
+            calls = [
+                call for call in text_tool_calls.recover(reply.content, request.tools, round_number)
+                if _signature(call) not in made
+            ]
             if not calls:
                 return reply.content or ""
             logger.warning(
                 "recovered a tool call the model wrote as text",
                 extra={"round": round_number, "tools": [c.function.name for c in calls], "request_id": request.request_id},
             )
-            reply_content = None
-        else:
-            reply_content = reply.content
 
         logger.info(
             "agent round requested tools",
@@ -86,7 +91,15 @@ def run_turn(request: OpenAIRequest, settings: Settings, http: httpx.Client) -> 
             },
         )
 
-        messages.append(_assistant_message(reply_content, calls))
+        # The text a model writes beside its calls ("let me check the
+        # permissions first") is never shown to anyone, so it is not sent
+        # back either. Sending it costs more than nothing: Ollama's qwen2.5
+        # template renders an assistant turn as its content OR its calls,
+        # never both, so with the text present the model's own history shows
+        # it narrating and a tool result arriving from nowhere — and on
+        # 2026-12-08 the 7B then started writing its calls as prose and JSON.
+        messages.append(_assistant_message(calls))
+        made.update(_signature(call) for call in calls)
 
         for call in calls:
             if calls_left <= 0 or time.monotonic() > deadline:
@@ -133,10 +146,22 @@ def run_turn(request: OpenAIRequest, settings: Settings, http: httpx.Client) -> 
     return complete(client, model, messages, settings).content or ""
 
 
-def _assistant_message(content: str | None, calls: list) -> dict:
+def _signature(call) -> tuple[str, str]:
+    """A call's name and arguments, compared without key order or empty values."""
+    try:
+        arguments = json.loads(call.function.arguments or "{}")
+    except ValueError:
+        return call.function.name, call.function.arguments or ""
+    if not isinstance(arguments, dict):
+        return call.function.name, json.dumps(arguments, sort_keys=True)
+    kept = {key: value for key, value in arguments.items() if value not in ("", None)}
+    return call.function.name, json.dumps(kept, sort_keys=True, ensure_ascii=False)
+
+
+def _assistant_message(calls: list) -> dict:
     return {
         "role": "assistant",
-        "content": content,
+        "content": None,
         "tool_calls": [
             {
                 "id": call.id,
